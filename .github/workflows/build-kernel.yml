@@ -1,0 +1,373 @@
+# Put this file in your own GitHub repo at .github/workflows/build-kernel.yml
+# and put camellian.config in the repo root. Optionally also put your current boot.img
+# (use a PRIVATE repo) in the root: the workflow then outputs a ready new-boot.img.
+# Then: Actions > Build camellian kernel > Run workflow.
+#
+# ksu_ref: ReSukiSU (now called BakaSU, repo Baka-SU/BakaSU) tag or branch to integrate, e.g. "main"
+# or a release tag. Empty = no root solution in the kernel. The ref is added to the output zip name.
+# This kernel is 4.14 non-GKI, so ReSukiSU is built in MANUAL HOOK mode (CONFIG_KSU_MANUAL_HOOK=y).
+# That needs hook calls patched into the kernel source: put your patch in the repo root as
+# ksu-manual-hook.patch and the workflow applies it. Without it the build will not hook anything.
+# NOTE: do not run KernelSU-style root and Magisk root at the same time.
+#
+# gpu_max_opp_idx selects the GPU's top frequency step for the 5G-C segment
+# (11 = stock 955 MHz, 10 = 970, 9 = 985, 8 = 1000, ... 0 = 1068 MHz).
+# The default (11) builds the stock kernel. The index is added to the output zip name.
+#
+# ll_top_mhz / ll_top_vproc change the top OPP (idx 0) of the LITTLE (LL, Cortex-A55) cluster,
+# l_top_mhz / l_top_vproc do the same for the big (L, Cortex-A76) cluster, in the FY variant tables.
+# Stock: LL 2000 MHz code 96 (1000 mV), L 2203 MHz code 104 (1050 mV).
+# Voltage = 400 mV + 6.25 mV x code. The defaults build the stock kernel.
+# Allowed: LL 2000-2499 MHz / code 96-116, L 2200-2699 MHz / code 104-120 (1150 mV).
+# This is the table (nominal) voltage; the EEM offset you set at runtime is subtracted from it.
+# Suggested steps: 2300 MHz / code 108 first, then 2400 MHz / code 112. Raise voltage only if a lower value fails.
+# All four values are added to the output zip name.
+#
+# gpu_top_mhz / gpu_top_vgpu rewrite GPU OPP row 0 (stock 1068 MHz, vgpu 85000) in all three segment tables.
+# vgpu is in 10 uV units (85000 = 850 mV) and must be a multiple of 625 (6.25 mV).
+# Allowed: 1068-1300 MHz, vgpu 85000-101250. Row 0 is only used when gpu_max_opp_idx is 0.
+# The EEM trim lowers the voltage at runtime, so vgpu here is the nominal (table) value.
+# Suggested starting points (table voltage follows MediaTek's own curve, about 0.7 mV per MHz):
+#   1100 MHz / 87500, 1150 / 91250, 1200 / 94375, 1250 / 98125, 1300 / 101250.
+# Both values are added to the output zip name.
+name: Build camellian kernel
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_ref:
+        description: "Kernel branch, or a full 40-character commit SHA"
+        default: "lineage-23.2"
+      clang_branch:
+        description: "AOSP prebuilts branch that contains clang-r383902"
+        default: "android11-release"
+      magisk_tag:
+        description: "Magisk release tag used only to get magiskboot (for repacking boot.img)"
+        default: "v28.1"
+      ksu_ref:
+        description: "ReSukiSU/BakaSU tag or branch (e.g. main or a release tag). Empty = no root in kernel"
+        default: ""
+      gpu_max_opp_idx:
+        description: "GPU top OPP index (11 = stock 955 MHz, 10 = 970, 9 = 985, 8 = 1000, 0 = 1068 MHz)"
+        default: "11"
+      ll_top_mhz:
+        description: "LITTLE (LL) cluster top frequency in MHz (2000 = stock)"
+        default: "2000"
+      ll_top_vproc:
+        description: "LL top voltage code: V = 400 mV + 6.25 mV x code (96 = stock 1000 mV, 112 = 1100 mV)"
+        default: "96"
+      l_top_mhz:
+        description: "Big (L) cluster top frequency in MHz, 2200-2699 (2203 = stock)"
+        default: "2203"
+      l_top_vproc:
+        description: "L top voltage code, 104-120: V = 400 mV + 6.25 mV x code (104 = stock 1050 mV, 112 = 1100 mV, 120 = 1150 mV)"
+        default: "104"
+      gpu_top_mhz:
+        description: "GPU OPP row 0 frequency in MHz, 1068-1300 (1068 = stock; only used when gpu_max_opp_idx is 0)"
+        default: "1068"
+      gpu_top_vgpu:
+        description: "GPU row 0 voltage in 10 uV units, multiple of 625, 85000-101250 (85000 = stock 850 mV)"
+        default: "85000"
+
+env:
+  KERNEL_REPO: https://github.com/cristidclxvi/android_kernel_xiaomi_camellia.git
+  # Release string of your current kernel. The vendor modules were built for this exact string.
+  EXPECTED_RELEASE: "4.14.357-openela-perf-gaa8ed47d4ad9"
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev cpio python3 xz-utils zip
+
+      - name: Get kernel source
+        env:
+          KERNEL_REF: ${{ inputs.kernel_ref }}
+        run: |
+          mkdir kernel && cd kernel
+          git init -q
+          git remote add origin "$KERNEL_REPO"
+          git fetch --depth=1 origin "$KERNEL_REF"
+          git checkout -q FETCH_HEAD
+          git log -1 --format='commit %H%n%s'
+          make kernelversion
+
+      - name: Integrate ReSukiSU / BakaSU (non-GKI, manual hook mode)
+        if: ${{ inputs.ksu_ref != '' }}
+        env:
+          KSU_REF: ${{ inputs.ksu_ref }}
+        run: |
+          set -e
+          cd kernel
+          # setup.sh clones the project (its Kbuild reads git metadata for the version, so it must be a real clone),
+          # symlinks it to drivers/kernelsu and hooks it into drivers/Makefile and drivers/Kconfig
+          curl -fLSs "https://raw.githubusercontent.com/ReSukiSU/ReSukiSU/main/kernel/setup.sh" | bash -s "$KSU_REF"
+          [ -e drivers/kernelsu/Kconfig ] || { echo "::error::drivers/kernelsu not set up, check the setup.sh command in the BakaSU docs"; exit 1; }
+          ls -la drivers/kernelsu
+          grep -n kernelsu drivers/Makefile drivers/Kconfig
+          # manual hooks: the 4.14 tree needs hook calls in fs/exec.c, fs/open.c, fs/stat.c, kernel/reboot.c
+          if [ -f ../ksu-manual-hook.patch ]; then
+            git apply --check ../ksu-manual-hook.patch
+            git apply ../ksu-manual-hook.patch
+            echo "applied ksu-manual-hook.patch"
+            git --no-pager diff --stat
+          else
+            echo "::warning::no ksu-manual-hook.patch in repo root, KernelSU hooks are NOT in the source (root will not work)"
+          fi
+          grep -rn "ksu_handle" fs kernel include 2>/dev/null | head -20 || true
+          # module unmounting uses path_umount (mainline 5.9), absent in 4.14 unless backported
+          grep -q 'path_umount' fs/namespace.c && echo "path_umount present" || echo "::warning::path_umount not found in fs/namespace.c"
+
+      - name: Set GPU top OPP index
+        env:
+          GPU_IDX: ${{ inputs.gpu_max_opp_idx }}
+        run: |
+          set -e
+          cd kernel
+          F=drivers/misc/mediatek/base/power/gpufreq_v1/mt6833/mtk_gpufreq_plat.c
+          case "$GPU_IDX" in 0|1|2|3|4|5|6|7|8|9|10|11) ;; *) echo "::error::gpu_max_opp_idx must be 0-11"; exit 1 ;; esac
+          [ "$(grep -c 'g_segment_max_opp_idx = 11;' "$F")" = 1 ] || { echo "::error::expected exactly one 'g_segment_max_opp_idx = 11;'"; exit 1; }
+          sed -i "s/g_segment_max_opp_idx = 11;/g_segment_max_opp_idx = ${GPU_IDX};/" "$F"
+          grep -n 'g_segment_max_opp_idx = ' "$F"
+
+      - name: Set GPU row 0 (top frequency and voltage)
+        env:
+          GPU_IDX: ${{ inputs.gpu_max_opp_idx }}
+          GPU_MHZ: ${{ inputs.gpu_top_mhz }}
+          GPU_V: ${{ inputs.gpu_top_vgpu }}
+        run: |
+          set -e
+          cd kernel
+          if [ "$GPU_MHZ" = 1068 ] && [ "$GPU_V" = 85000 ]; then
+            echo "stock GPU row 0, skipping"
+            exit 0
+          fi
+          case "$GPU_MHZ" in ''|*[!0-9]*|0*) echo "::error::gpu_top_mhz must be a plain number"; exit 1 ;; esac
+          case "$GPU_V" in ''|*[!0-9]*|0*) echo "::error::gpu_top_vgpu must be a plain number"; exit 1 ;; esac
+          [ "$GPU_MHZ" -ge 1068 ] && [ "$GPU_MHZ" -le 1300 ] || { echo "::error::gpu_top_mhz must be 1068-1300"; exit 1; }
+          [ "$GPU_V" -ge 85000 ] && [ "$GPU_V" -le 101250 ] || { echo "::error::gpu_top_vgpu must be 85000-101250"; exit 1; }
+          [ $(( GPU_V % 625 )) = 0 ] || { echo "::error::gpu_top_vgpu must be a multiple of 625 (6.25 mV)"; exit 1; }
+          if [ "$GPU_IDX" != 0 ]; then
+            echo "::warning::gpu_max_opp_idx is $GPU_IDX, not 0, so GPU row 0 will not be used"
+          fi
+          F=drivers/misc/mediatek/base/power/include/gpufreq_v1/mt6833/mtk_gpufreq_internal_plat.h
+          OLD='GPUOP(1068000, 85000, 85000, POSDIV_POWER_2, 1875)'
+          [ "$(grep -cF "$OLD" "$F")" = 3 ] || { echo "::error::expected exactly 3 stock row-0 entries (one per segment table)"; exit 1; }
+          sed -i "s/GPUOP(1068000, 85000, 85000, POSDIV_POWER_2, 1875)/GPUOP(${GPU_MHZ}000, ${GPU_V}, ${GPU_V}, POSDIV_POWER_2, 1875)/" "$F"
+          grep -n "GPUOP(${GPU_MHZ}000" "$F"
+          echo "--- other mentions of 1068000 in the power code (for information):"
+          grep -rn "1068000" drivers/misc/mediatek/base/power | grep -v "$F" || true
+          git --no-pager diff --stat
+
+      - name: Set CPU top OPPs (LL and L)
+        env:
+          LL_MHZ: ${{ inputs.ll_top_mhz }}
+          LL_V: ${{ inputs.ll_top_vproc }}
+          L_MHZ: ${{ inputs.l_top_mhz }}
+          L_V: ${{ inputs.l_top_vproc }}
+        run: |
+          set -e
+          cd kernel
+          if [ "$LL_MHZ" = 2000 ] && [ "$LL_V" = 96 ] && [ "$L_MHZ" = 2203 ] && [ "$L_V" = 104 ]; then
+            echo "stock CPU OPPs, skipping"
+            exit 0
+          fi
+          case "$LL_MHZ" in 2[0-4][0-9][0-9]) ;; *) echo "::error::ll_top_mhz must be 2000-2499"; exit 1 ;; esac
+          case "$L_MHZ" in 2[2-6][0-9][0-9]) ;; *) echo "::error::l_top_mhz must be 2200-2699"; exit 1 ;; esac
+          case "$LL_V" in 9[6-9]|10[0-9]|11[0-6]) ;; *) echo "::error::ll_top_vproc must be 96-116"; exit 1 ;; esac
+          case "$L_V" in 10[4-9]|11[0-9]|120) ;; *) echo "::error::l_top_vproc must be 104-120"; exit 1 ;; esac
+          D=drivers/misc/mediatek/base/power/cpufreq_v1/src/mach/mt6833
+          H=$D/mtk_cpufreq_opp_table.h
+          P=$D/mtk_cpufreq_opp_pv_table.h
+
+          # Big (L) cluster first: its stock row { 2203, 104, 1, 1 } is the first match in the file
+          # until the LL row is changed. The FY table comes before B20G and B24G.
+          if [ "$L_MHZ" != 2203 ] || [ "$L_V" != 104 ]; then
+            HV=$(( (400000 + 6250 * L_V) / 10 ))
+            [ "$(grep -c '^#define CPU_DVFS_FREQ0_L_FY[[:space:]]*2203000' $H)" = 1 ] || { echo "::error::FREQ0_L_FY not found"; exit 1; }
+            [ "$(grep -c '^#define CPU_DVFS_VOLT0_VPROC2_FY[[:space:]]*105000' $H)" = 1 ] || { echo "::error::VOLT0_VPROC2_FY not found"; exit 1; }
+            [ "$(grep -n -m1 '{ 2203, 104, 1, 1 },' $P | cut -d: -f1)" -lt 60 ] || { echo "::error::FY L row not where expected"; exit 1; }
+            sed -i "s/^\(#define CPU_DVFS_FREQ0_L_FY[[:space:]]*\)2203000/\1${L_MHZ}000/" $H
+            sed -i "s/^\(#define CPU_DVFS_VOLT0_VPROC2_FY[[:space:]]*\)105000/\1${HV}/" $H
+            sed -i "0,/{ 2203, 104, 1, 1 },/s//{ ${L_MHZ}, ${L_V}, 1, 1 },/" $P
+          fi
+
+          # LITTLE (LL) cluster
+          if [ "$LL_MHZ" != 2000 ] || [ "$LL_V" != 96 ]; then
+            HV=$(( (400000 + 6250 * LL_V) / 10 ))
+            [ "$(grep -c '^#define CPU_DVFS_FREQ0_LL_FY[[:space:]]*2000000' $H)" = 1 ] || { echo "::error::FREQ0_LL_FY not found"; exit 1; }
+            [ "$(grep -c '^#define CPU_DVFS_VOLT0_VPROC1_FY[[:space:]]*100000' $H)" = 1 ] || { echo "::error::VOLT0_VPROC1_FY not found"; exit 1; }
+            [ "$(grep -n -m1 '{ 2000, 96, 1, 1 },' $P | cut -d: -f1)" -lt 40 ] || { echo "::error::FY LL row not where expected"; exit 1; }
+            sed -i "s/^\(#define CPU_DVFS_FREQ0_LL_FY[[:space:]]*\)2000000/\1${LL_MHZ}000/" $H
+            sed -i "s/^\(#define CPU_DVFS_VOLT0_VPROC1_FY[[:space:]]*\)100000/\1${HV}/" $H
+            sed -i "0,/{ 2000, 96, 1, 1 },/s//{ ${LL_MHZ}, ${LL_V}, 1, 1 },/" $P
+          fi
+
+          git --no-pager diff --stat
+          git --no-pager diff -U0 -- $H $P
+
+      - name: Get toolchains (clang r383902 + GCC 4.9 binutils)
+        env:
+          CLANG_BRANCH: ${{ inputs.clang_branch }}
+        run: |
+          set -e
+          mkdir -p tc/clang
+          curl -fL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/${CLANG_BRANCH}/clang-r383902.tar.gz" | tar -xz -C tc/clang
+          git clone --depth=1 -b "$CLANG_BRANCH" https://android.googlesource.com/platform/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9 tc/gcc
+          tc/clang/bin/clang --version | head -1
+
+      - name: Configure
+        env:
+          KSU_REF: ${{ inputs.ksu_ref }}
+        run: |
+          set -e
+          cd kernel
+          mkdir out
+          cp ../camellian.config out/.config
+          S="scripts/config --file out/.config"
+          # keep the release string identical so the /vendor modules still load.
+          # (LOCALVERSION= on the make lines below stops the kernel appending a "+" to the release)
+          $S --set-str LOCALVERSION "-perf-gaa8ed47d4ad9" -d LOCALVERSION_AUTO
+          # TCP: BBR + fq packet schedulers, default congestion control cubic
+          $S -e TCP_CONG_BBR -e NET_SCH_FQ -e NET_SCH_FQ_CODEL
+          $S -d DEFAULT_BIC -e DEFAULT_CUBIC
+          # zram: zstd
+          $S -e CRYPTO_ZSTD
+          # zram: writeback of idle/incompressible pages to a backing device (needs a boot script to set up)
+          $S -e ZRAM_WRITEBACK
+          # CPU governors and idle governor (built in; none becomes the default)
+          $S -e CPU_FREQ_GOV_CONSERVATIVE -e CPU_FREQ_GOV_INTERACTIVE -e CPU_IDLE_GOV_LADDER
+          # More TCP congestion algorithms (built in, so they show up without loading modules)
+          for o in HSTCP HYBLA VEGAS NV SCALABLE LP VENO YEAH ILLINOIS DCTCP CDG; do $S -e TCP_CONG_$o; done
+          # ReSukiSU / BakaSU, manual hook mode (the default tracepoint hook is GKI 2.0 only)
+          if [ -n "$KSU_REF" ]; then
+            $S -e KSU -e KSU_MANUAL_HOOK
+          fi
+          # I/O: BFQ is a blk-mq scheduler and this kernel's UFS uses the legacy block layer
+          # (SCSI_MQ_DEFAULT is off), so BFQ would not be selectable unless blk-mq is enabled too.
+          # That changes the storage path, so it is left OFF by default. Uncomment to test separately:
+          # $S -e IOSCHED_BFQ -e SCSI_MQ_DEFAULT
+          export PATH="$PWD/../tc/clang/bin:$PWD/../tc/gcc/bin:$PATH"
+          export LD_LIBRARY_PATH="$PWD/../tc/clang/lib64:$LD_LIBRARY_PATH"
+          make O=out ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy \
+               CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-android- LOCALVERSION= olddefconfig
+          grep -E 'CONFIG_(DEFAULT_TCP_CONG|LOCALVERSION|LOCALVERSION_AUTO)[= ]' out/.config
+          # olddefconfig silently drops options whose dependencies are not met, so verify each one stuck
+          MISSING=0
+          OPTS="TCP_CONG_BBR NET_SCH_FQ NET_SCH_FQ_CODEL CRYPTO_ZSTD ZRAM_WRITEBACK \
+                CPU_FREQ_GOV_CONSERVATIVE CPU_FREQ_GOV_INTERACTIVE CPU_IDLE_GOV_LADDER \
+                TCP_CONG_HSTCP TCP_CONG_HYBLA TCP_CONG_VEGAS TCP_CONG_NV TCP_CONG_SCALABLE \
+                TCP_CONG_LP TCP_CONG_VENO TCP_CONG_YEAH TCP_CONG_ILLINOIS TCP_CONG_DCTCP TCP_CONG_CDG"
+          if [ -n "$KSU_REF" ]; then OPTS="$OPTS KSU KSU_MANUAL_HOOK"; fi
+          for o in $OPTS; do
+            grep -q "^CONFIG_$o=y" out/.config && echo "ok   $o" || { echo "::error::CONFIG_$o did not stick"; MISSING=1; }
+          done
+          grep -q '^CONFIG_DEFAULT_TCP_CONG="cubic"' out/.config || { echo "::error::default TCP is not cubic"; MISSING=1; }
+          [ "$MISSING" = 0 ]
+
+      - name: Build Image
+        run: |
+          set -e
+          cd kernel
+          export PATH="$PWD/../tc/clang/bin:$PWD/../tc/gcc/bin:$PATH"
+          export LD_LIBRARY_PATH="$PWD/../tc/clang/lib64:$LD_LIBRARY_PATH"
+          make -j"$(nproc)" O=out ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy \
+               CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-android- LOCALVERSION= Image
+
+      - name: Check release string matches current kernel
+        run: |
+          IMG=kernel/out/arch/arm64/boot/Image
+          REL=$(grep -a -m1 -o 'Linux version [^ ]*' "$IMG" | awk '{print $3}')
+          echo "built:    $REL"
+          echo "expected: $EXPECTED_RELEASE"
+          echo "--- version banners found in the Image:"
+          grep -a -o 'Linux version [^(]*' "$IMG" | head -3
+          echo "--- source version:"
+          head -6 kernel/Makefile | grep -E 'VERSION|PATCHLEVEL|SUBLEVEL|EXTRAVERSION'
+          [ "$REL" = "$EXPECTED_RELEASE" ] || { echo "::error::release string differs, vendor modules would not load"; exit 1; }
+
+      - name: Repack boot.img with the new kernel (only if boot.img is in the repo)
+        env:
+          MAGISK_TAG: ${{ inputs.magisk_tag }}
+        run: |
+          set -e
+          if [ ! -f boot.img ]; then echo "No boot.img in repo, skipping repack"; exit 0; fi
+          curl -fL -o magisk.apk "https://github.com/topjohnwu/Magisk/releases/download/${MAGISK_TAG}/Magisk-${MAGISK_TAG}.apk"
+          mkdir -p mb && unzip -o -j magisk.apk lib/x86_64/libmagiskboot.so -d mb
+          chmod +x mb/libmagiskboot.so
+          MB="$PWD/mb/libmagiskboot.so"
+          mkdir pack && cp boot.img pack/ && cd pack
+          "$MB" unpack boot.img
+          echo "--- original kernel in boot.img:"
+          file kernel
+          cp ../kernel/out/arch/arm64/boot/Image kernel
+          "$MB" repack boot.img new-boot.img
+          ls -l boot.img new-boot.img
+
+      - name: Package flashable zip (AnyKernel3)
+        env:
+          GPU_IDX: ${{ inputs.gpu_max_opp_idx }}
+          GPU_MHZ: ${{ inputs.gpu_top_mhz }}
+          GPU_V: ${{ inputs.gpu_top_vgpu }}
+          LL_MHZ: ${{ inputs.ll_top_mhz }}
+          LL_V: ${{ inputs.ll_top_vproc }}
+          L_MHZ: ${{ inputs.l_top_mhz }}
+          L_V: ${{ inputs.l_top_vproc }}
+          KSU_REF: ${{ inputs.ksu_ref }}
+        run: |
+          set -e
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git ak3
+          cd ak3
+          rm -rf .git .github
+          cp ../kernel/out/arch/arm64/boot/Image ./Image
+          # minimal script: swap only the kernel, leave the ramdisk (and Magisk) untouched
+          cat > anykernel.sh <<'EOF'
+          properties() { '
+          kernel.string=camellian custom kernel 4.14.357 (BBR, zstd, extra governors)
+          do.devicecheck=0
+          do.modules=0
+          do.systemless=0
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=
+          supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; }
+
+          boot_attributes() {
+          set_perm_recursive 0 0 755 644 $RAMDISK/*;
+          set_perm_recursive 0 0 750 750 $RAMDISK/init* $RAMDISK/sbin;
+          }
+
+          BLOCK=boot;
+          IS_SLOT_DEVICE=auto;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+
+          . tools/ak3-core.sh;
+
+          split_boot;
+          flash_boot;
+          EOF
+          KSU_SUFFIX=""
+          if [ -n "$KSU_REF" ]; then KSU_SUFFIX="-resukisu$(echo "$KSU_REF" | tr '/' '_')"; fi
+          ZIP="camellian-AnyKernel3-gpu${GPU_IDX}-${GPU_MHZ}v${GPU_V}-ll${LL_MHZ}v${LL_V}-l${L_MHZ}v${L_V}${KSU_SUFFIX}.zip"
+          zip -r9 "../$ZIP" . -x '*.git*'
+          ls -l "../$ZIP"
+
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: camellian-kernel-gpu${{ inputs.gpu_max_opp_idx }}-${{ inputs.gpu_top_mhz }}v${{ inputs.gpu_top_vgpu }}-ll${{ inputs.ll_top_mhz }}v${{ inputs.ll_top_vproc }}-l${{ inputs.l_top_mhz }}v${{ inputs.l_top_vproc }}${{ inputs.ksu_ref != '' && '-resukisu' || '' }}
+          path: |
+            kernel/out/arch/arm64/boot/Image
+            kernel/out/.config
+            pack/new-boot.img
+            camellian-AnyKernel3-*.zip
+          if-no-fil
